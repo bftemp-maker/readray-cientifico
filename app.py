@@ -1,17 +1,18 @@
 import io
 import json
 import os
+import random
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 import streamlit as st
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import nsdecls, qn
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
 from docx.shared import Cm, Inches, Pt, RGBColor
 from google import genai
 from google.genai import types
@@ -27,6 +28,14 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+DEFAULT_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.8-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+]
 
 EDITORIAL_CSS = """
 <style>
@@ -197,14 +206,6 @@ EDITORIAL_CSS = """
     color: #111111;
 }
 
-.figure-frame {
-    background: #FFFFFF;
-    border: 1px solid var(--border-soft);
-    border-radius: 10px;
-    padding: 1rem;
-    margin: 1.1rem 0 1.35rem 0;
-}
-
 .figure-caption {
     font-size: 0.86rem;
     color: #52525B;
@@ -340,9 +341,7 @@ def crop_figures_from_pdf(
             if isinstance(bbox, list) and len(bbox) == 4:
                 try:
                     ymin, xmin, ymax, xmax = [float(v) for v in bbox]
-                    # Valida sanidade da caixa normalizada (0..1000)
                     if 0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000:
-                        # Aplica margem leve de respiro (1.2%)
                         pad_y = int(h * 0.012)
                         pad_x = int(w * 0.012)
                         top = max(0, int((ymin / 1000.0) * h) - pad_y)
@@ -355,7 +354,6 @@ def crop_figures_from_pdf(
                 except (TypeError, ValueError):
                     cropped_img = None
 
-            # Fallback: tenta encontrar a maior imagem embutida na página via PyMuPDF
             if cropped_img is None:
                 page = doc[page_num - 1]
                 img_infos = page.get_image_info(xrefs=True)
@@ -394,7 +392,7 @@ def crop_figures_from_pdf(
 
 
 # =============================================================================
-# CLIENTE GEMINI + PARSER JSON ROBUSTO
+# CLIENTE GEMINI + DESCOBERTA DE MODELOS + PROTEÇÃO CONTRA 503/429/404
 # =============================================================================
 def parse_json_robust(raw_text: str) -> Dict[str, Any]:
     """Extrai e valida JSON mesmo quando o modelo envolve o texto em cercas ou comentários."""
@@ -402,7 +400,6 @@ def parse_json_robust(raw_text: str) -> Dict[str, Any]:
         raise ValueError("A IA retornou uma resposta vazia.")
 
     cleaned = raw_text.strip()
-    # Remove cercas markdown se existirem
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
     if fence_match:
         cleaned = fence_match.group(1).strip()
@@ -412,45 +409,189 @@ def parse_json_robust(raw_text: str) -> Dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
-    # Tenta recortar entre o primeiro '{' e o último '}'
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end != -1 and end > start:
         candidate = cleaned[start : end + 1]
-        # Remove vírgulas sobrando antes de } ou ]
         candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
         return json.loads(candidate)
 
     raise ValueError("Não foi possível interpretar o JSON retornado pelo modelo.")
 
 
-def call_gemini_json(
+def classify_gemini_error(exc: Exception) -> str:
+    """Classifica o tipo de erro da API do Gemini para decidir retry ou troca de modelo."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("401", "403", "api_key_invalid", "permission_denied", "unauthenticated", "invalid api key")):
+        return "auth"
+    if any(tok in msg for tok in ("404", "not_found", "no longer available", "not found for api version", "not supported for generatecontent")):
+        return "not_found"
+    if any(tok in msg for tok in ("503", "unavailable", "high demand", "overloaded", "500", "internal", "504", "deadline", "timeout", "temporarily")):
+        return "transient_overload"
+    if any(tok in msg for tok in ("429", "resource_exhausted", "quota", "rate limit")):
+        return "rate_limit"
+    return "other"
+
+
+def discover_available_gemini_models(client: genai.Client) -> List[str]:
+    """Consulta os modelos Gemini compatíveis com generateContent ativos na chave do usuário."""
+    discovered: List[str] = []
+    excluded_keywords = (
+        "embedding",
+        "imagen",
+        "veo",
+        "aqa",
+        "tts",
+        "audio",
+        "robotics",
+        "computer-use",
+        "deep-research",
+        "live",
+        "bisect",
+    )
+    try:
+        for m in client.models.list():
+            raw_name = getattr(m, "name", "") or ""
+            short_name = raw_name.replace("models/", "").strip()
+            if not short_name.startswith("gemini-"):
+                continue
+            low = short_name.lower()
+            if any(bad in low for bad in excluded_keywords):
+                continue
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if actions and not any("generatecontent" in str(a).lower() for a in actions):
+                continue
+            if short_name not in discovered:
+                discovered.append(short_name)
+    except Exception:
+        return []
+
+    def _model_rank(name: str) -> Tuple[int, str]:
+        low = name.lower()
+        if "flash" in low and "lite" not in low:
+            return (0, name)
+        if "flash-lite" in low or "lite" in low:
+            return (1, name)
+        if "pro" in low:
+            return (2, name)
+        return (3, name)
+
+    discovered.sort(key=_model_rank)
+    return discovered
+
+
+def build_model_fallback_chain(
+    primary_model: str,
+    discovered_models: Optional[List[str]] = None,
+    enable_fallback: bool = True,
+) -> List[str]:
+    """Monta a fila ordenada de modelos: principal primeiro, depois alternativas válidas."""
+    primary_clean = primary_model.replace("models/", "").strip()
+    if not enable_fallback:
+        return [primary_clean]
+
+    candidates: List[str] = [primary_clean]
+    for m in (discovered_models or []):
+        m_clean = m.replace("models/", "").strip()
+        if m_clean and m_clean not in candidates:
+            candidates.append(m_clean)
+    for m in DEFAULT_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates
+
+
+def call_gemini_resilient(
     client: genai.Client,
-    model_name: str,
+    model_chain: List[str],
     contents: List[Any],
     system_instruction: str,
     temperature: float = 0.15,
-    max_retries: int = 3,
-) -> Dict[str, Any]:
-    """Executa chamada estruturada ao Gemini com retry automático e backoff exponencial."""
-    last_error: Optional[Exception] = None
-    for attempt in range(max_retries):
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=temperature,
-                    response_mime_type="application/json",
-                ),
-            )
-            return parse_json_robust(response.text or "")
-        except Exception as exc:
-            last_error = exc
-            if attempt < max_retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Falha na chamada à API do Gemini após {max_retries} tentativas: {last_error}")
+    expect_json: bool = True,
+    max_retries_per_model: int = 4,
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> Tuple[Any, str]:
+    """
+    Executa chamada ao Gemini com:
+    - Pausas progressivas (backoff exponencial + jitter) para picos 503/429.
+    - Troca automática para modelo alternativo em caso de 503 persistente, 429 ou 404.
+    - Falha imediata com explicação clara para erro de chave (401/403).
+    """
+    backoff_schedule = [4.0, 9.0, 16.0, 25.0]
+    attempt_errors: List[str] = []
+
+    for model_idx, current_model in enumerate(model_chain):
+        retries_for_this = max_retries_per_model if model_idx == 0 else min(3, max_retries_per_model)
+
+        for attempt in range(retries_for_this):
+            try:
+                config_kwargs: Dict[str, Any] = {
+                    "system_instruction": system_instruction,
+                    "temperature": temperature,
+                }
+                if expect_json:
+                    config_kwargs["response_mime_type"] = "application/json"
+
+                response = client.models.generate_content(
+                    model=current_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+                raw_text = response.text or ""
+                if expect_json:
+                    return parse_json_robust(raw_text), current_model
+                return raw_text, current_model
+
+            except Exception as exc:
+                err_kind = classify_gemini_error(exc)
+                attempt_errors.append(f"{current_model} (tentativa {attempt + 1}): {exc}")
+
+                if err_kind == "auth":
+                    raise RuntimeError(
+                        "Chave da API do Gemini inválida ou sem permissão (401/403). "
+                        "Confira sua GEMINI_API_KEY em Settings > Secrets ou na barra lateral."
+                    ) from exc
+
+                if err_kind == "not_found":
+                    if status_callback:
+                        status_callback(f"   Modelo `{current_model}` indisponível (404). Testando próximo modelo...")
+                    break
+
+                if err_kind in ("transient_overload", "rate_limit"):
+                    has_more_retries = attempt < retries_for_this - 1
+                    if has_more_retries:
+                        base_wait = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                        wait_s = base_wait + random.uniform(0.5, 2.0)
+                        motivo = "alta demanda (503)" if err_kind == "transient_overload" else "limite temporário (429)"
+                        if status_callback:
+                            status_callback(
+                                f"   Servidor do `{current_model}` com {motivo}. "
+                                f"Aguardando {wait_s:.0f}s para tentar novamente ({attempt + 2}/{retries_for_this})..."
+                            )
+                        time.sleep(wait_s)
+                        continue
+                    else:
+                        if model_idx < len(model_chain) - 1 and status_callback:
+                            next_model = model_chain[model_idx + 1]
+                            status_callback(
+                                f"   `{current_model}` segue congestionado. Alternando automaticamente para `{next_model}`..."
+                            )
+                        break
+
+                # Outros erros (ex.: JSON malformado pontual): tenta mais uma vez com pausa curta
+                if attempt < min(2, retries_for_this - 1):
+                    wait_s = 2.5 * (attempt + 1)
+                    if status_callback:
+                        status_callback(f"   Ajustando resposta do `{current_model}` (tentativa {attempt + 2})...")
+                    time.sleep(wait_s)
+                    continue
+                break
+
+    resumo_erro = attempt_errors[-1] if attempt_errors else "Erro desconhecido."
+    raise RuntimeError(
+        "Todos os modelos tentados estavam indisponíveis ou sobrecarregados no momento. "
+        f"Último detalhe retornado pela API: {resumo_erro}"
+    )
 
 
 # =============================================================================
@@ -458,10 +599,11 @@ def call_gemini_json(
 # =============================================================================
 def pass1_extract_raw_facts(
     client: genai.Client,
-    model_name: str,
+    model_chain: List[str],
     pdf_bytes: bytes,
     num_pages: int,
-) -> Dict[str, Any]:
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], str]:
     """
     CAMADA 1: Extração visual literal de metadados, métricas numéricas, unidades exatas,
     condições experimentais e coordenadas das figuras diretamente do PDF original.
@@ -533,23 +675,26 @@ REGRAS PARA `metricas_brutas`:
 - Confira DUAS VEZES a letra grega μ (micro) versus m (mili) na imagem da página, pois extratores de texto costumam trocar μ por m."""
 
     pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
-    return call_gemini_json(
+    return call_gemini_resilient(
         client=client,
-        model_name=model_name,
+        model_chain=model_chain,
         contents=[pdf_part, user_prompt],
         system_instruction=system_prompt,
         temperature=0.1,
+        expect_json=True,
+        status_callback=status_callback,
     )
 
 
 def pass2_generate_didactic_note(
     client: genai.Client,
-    model_name: str,
+    model_chain: List[str],
     pdf_bytes: bytes,
     raw_facts: Dict[str, Any],
     mode: str,
     language: str,
-) -> Dict[str, Any]:
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], str]:
     """
     CAMADA 2: Gera a leitura completa, estruturada e didática no padrão Readray,
     travada nos fatos brutos extraídos na Camada 1.
@@ -657,12 +802,14 @@ Retorne o JSON estritamente nesta estrutura:
 }}"""
 
     pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
-    return call_gemini_json(
+    return call_gemini_resilient(
         client=client,
-        model_name=model_name,
+        model_chain=model_chain,
         contents=[pdf_part, user_prompt],
         system_instruction=system_prompt,
         temperature=0.2,
+        expect_json=True,
+        status_callback=status_callback,
     )
 
 
@@ -730,18 +877,15 @@ def detect_unit_discrepancies(
     note_text = flatten_note_text(note_data)
     note_pairs = _extract_number_unit_pairs(note_text)
 
-    # Mapa de números -> unidades verificadas nos fatos brutos (extração visual)
     raw_num_units: Dict[str, set] = {}
     for m in raw_facts.get("metricas_brutas") or []:
         val = _normalize_num_str(str(m.get("valor_exato") or ""))
         unit = str(m.get("unidade") or "").strip().replace("u", "μ")
         if val and unit:
             raw_num_units.setdefault(val, set()).add(unit)
-        # Também extrai da citação literal
         for n, u in _extract_number_unit_pairs(str(m.get("citacao_literal") or "")):
             raw_num_units.setdefault(n, set()).add(u)
 
-    # Texto bruto do PDF (atenção: pode ter μ corrompido, serve como apoio complementar)
     full_pdf_text = "\n".join(p["text"] for p in pages_text)
     pdf_pairs = set(_extract_number_unit_pairs(full_pdf_text))
 
@@ -769,12 +913,10 @@ def detect_unit_discrepancies(
                     seen_alerts.add(alert)
                     discrepancies.append(alert)
         else:
-            # Verifica se o número aparece em raw_num_units com outra unidade da mesma família
             if (num, norm_unit) not in pdf_pairs:
                 for raw_n, raw_u_set in raw_num_units.items():
                     if raw_n == num:
                         continue
-                    # Checa se é parte de uma faixa (ex.: "2-200")
                     if num in raw_n.split("-"):
                         same_fam = [u for u in raw_u_set if family_lookup.get(u) == fam]
                         if same_fam and norm_unit not in same_fam:
@@ -786,7 +928,6 @@ def detect_unit_discrepancies(
                                 seen_alerts.add(alert)
                                 discrepancies.append(alert)
 
-    # Verifica presença de LaTeX bruto residual ($...$ ou \mu)
     if re.search(r"\\(mu|rightarrow|Delta|alpha|beta|pm)\b", note_text) or re.search(r"\$[^$]{1,40}\$", note_text):
         discrepancies.append(
             "Foram detectados trechos com código LaTeX bruto ($...$ ou comandos com barra invertida). "
@@ -798,12 +939,13 @@ def detect_unit_discrepancies(
 
 def pass3_audit_and_fix_note(
     client: genai.Client,
-    model_name: str,
+    model_chain: List[str],
     pdf_bytes: bytes,
     raw_facts: Dict[str, Any],
     draft_note: Dict[str, Any],
     python_alerts: List[str],
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
     """
     CAMADA 3: Revisão científica independente silenciosa.
     Cruza a nota rascunho contra o PDF visual original, os fatos brutos e os alertas do Python,
@@ -852,19 +994,21 @@ Retorne EXCLUSIVAMENTE este JSON:
 }}"""
 
     pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
-    result = call_gemini_json(
+    result, used_model = call_gemini_resilient(
         client=client,
-        model_name=model_name,
+        model_chain=model_chain,
         contents=[pdf_part, user_prompt],
         system_instruction=system_prompt,
         temperature=0.1,
+        expect_json=True,
+        status_callback=status_callback,
     )
 
     final_note = result.get("nota_final")
     audit_report = result.get("relatorio_auditoria") or {"correcoes_aplicadas": [], "status": "verificado"}
     if not isinstance(final_note, dict) or not final_note.get("secoes"):
-        return draft_note, audit_report
-    return final_note, audit_report
+        return draft_note, audit_report, used_model
+    return final_note, audit_report, used_model
 
 
 # =============================================================================
@@ -904,7 +1048,6 @@ def build_word_docx(
         section.left_margin = Cm(2.5)
         section.right_margin = Cm(2.5)
 
-    # Estilo base Normal: Times New Roman 12, espaçamento 1.5
     normal_style = doc.styles["Normal"]
     normal_style.font.name = "Times New Roman"
     normal_style.font.size = Pt(12)
@@ -939,7 +1082,6 @@ def build_word_docx(
             run.font.color.rgb = RGBColor(*color)
         return p
 
-    # Título e metadados (sem capa)
     add_styled_p(
         note.get("titulo", "Nota Científica"),
         bold=True,
@@ -956,7 +1098,6 @@ def build_word_docx(
             space_after=12,
         )
 
-    # Bloco "Em um relance"
     glance = note.get("em_um_relance") or {}
     if glance:
         add_styled_p("Em um relance", bold=True, size=13, space_before=4, space_after=6)
@@ -990,7 +1131,6 @@ def build_word_docx(
 
         add_styled_p("", space_after=6)
 
-    # Seções numeradas
     rendered_figs_in_doc = set()
     for sec in note.get("secoes") or []:
         sec_title = f"{sec.get('numero', '')}. {sec.get('titulo', '')}".strip(". ")
@@ -1092,7 +1232,6 @@ def build_word_docx(
                             space_after=8,
                         )
 
-    # Figuras extraídas que eventualmente não foram citadas em subseções
     remaining_figs = [f for fid, f in figures_map.items() if fid not in rendered_figs_in_doc]
     if remaining_figs:
         add_styled_p("Figuras adicionais do artigo", bold=True, size=13, space_before=10, space_after=6)
@@ -1177,6 +1316,9 @@ def init_session_state() -> None:
         "pdf_filename": "",
         "chat_history": [],
         "selected_pdf_page": 1,
+        "discovered_models": [],
+        "last_used_model": "",
+        "audit_warning": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -1224,6 +1366,8 @@ with st.sidebar:
             help="No Streamlit Cloud, salve como GEMINI_API_KEY em Settings > Secrets para não precisar digitar.",
         )
 
+    api_key = get_api_key(manual_api_key)
+
     st.markdown("#### Configurações da Leitura")
     selected_mode = st.selectbox(
         "Estilo da nota",
@@ -1241,12 +1385,40 @@ with st.sidebar:
         index=0,
     )
 
+    model_options: List[str] = []
+    for m in (st.session_state["discovered_models"] + DEFAULT_MODELS):
+        if m not in model_options:
+            model_options.append(m)
+
     selected_model = st.selectbox(
-        "Modelo Gemini",
-        ["gemini-3.8-flash", "gemini-2.5-pro"],
+        "Modelo Gemini principal",
+        model_options,
         index=0,
-        help="Flash é rápido e econômico; Pro oferece profundidade máxima em artigos muito densos.",
+        help="Se o modelo principal sofrer pico de demanda (503), o app aguarda e alterna automaticamente para um modelo reserva.",
     )
+
+    auto_fallback_opt = st.checkbox(
+        "Troca automática de modelo em pico 503/429",
+        value=True,
+        help="Mantém o processamento rodando usando modelos alternativos disponíveis na sua chave se o principal estiver congestionado.",
+    )
+
+    if st.button("🔍 Detectar modelos da minha chave", use_container_width=True):
+        if not api_key:
+            st.warning("Informe sua chave da API primeiro.")
+        else:
+            with st.spinner("Consultando modelos ativos na sua chave..."):
+                try:
+                    tmp_client = genai.Client(api_key=api_key)
+                    found = discover_available_gemini_models(tmp_client)
+                    if found:
+                        st.session_state["discovered_models"] = found
+                        st.success(f"{len(found)} modelo(s) detectado(s)!")
+                        st.rerun()
+                    else:
+                        st.info("Mantida a lista padrão de modelos.")
+                except Exception as exc:
+                    st.error(f"Não foi possível listar modelos: {exc}")
 
     extract_figures_opt = st.checkbox("Extrair figuras originais do PDF", value=True)
     run_audit_opt = st.checkbox("Auditoria científica silenciosa (3 camadas)", value=True)
@@ -1258,9 +1430,26 @@ with st.sidebar:
             st.markdown(f"**{sec.get('numero', '')}** · {sec.get('titulo', '')}")
         st.markdown("---")
         if st.button("＋ Analisar outro PDF", use_container_width=True):
-            for key in ("analysis_result", "raw_facts", "audit_report", "figures_map", "pages_text", "pdf_bytes", "pdf_filename", "chat_history"):
-                st.session_state[key] = {} if key == "figures_map" else ([] if key in ("pages_text", "chat_history") else None)
-            st.session_state["pdf_filename"] = ""
+            for key in (
+                "analysis_result",
+                "raw_facts",
+                "audit_report",
+                "figures_map",
+                "pages_text",
+                "pdf_bytes",
+                "pdf_filename",
+                "chat_history",
+                "last_used_model",
+                "audit_warning",
+            ):
+                if key == "figures_map":
+                    st.session_state[key] = {}
+                elif key in ("pages_text", "chat_history"):
+                    st.session_state[key] = []
+                elif key in ("pdf_filename", "last_used_model", "audit_warning"):
+                    st.session_state[key] = ""
+                else:
+                    st.session_state[key] = None
             st.session_state["selected_pdf_page"] = 1
             st.rerun()
 
@@ -1268,8 +1457,6 @@ with st.sidebar:
 # =============================================================================
 # ÁREA PRINCIPAL: UPLOAD OU LEITURA DA NOTA
 # =============================================================================
-api_key = get_api_key(manual_api_key)
-
 if st.session_state["analysis_result"] is None:
     st.markdown(
         """
@@ -1312,12 +1499,32 @@ if st.session_state["analysis_result"] is None:
                             pages_text = pages_preview
                             num_pages = len(pages_text)
 
+                            # Descobre modelos disponíveis na chave automaticamente uma vez por sessão
+                            if auto_fallback_opt and not st.session_state["discovered_models"]:
+                                found_models = discover_available_gemini_models(client)
+                                if found_models:
+                                    st.session_state["discovered_models"] = found_models
+
+                            model_chain = build_model_fallback_chain(
+                                primary_model=selected_model,
+                                discovered_models=st.session_state["discovered_models"],
+                                enable_fallback=auto_fallback_opt,
+                            )
+
                             st.write("2/4 · Extraindo métricas literais, unidades exatas e posições das figuras (leitura visual)...")
-                            raw_facts = pass1_extract_raw_facts(
+                            raw_facts, model_p1 = pass1_extract_raw_facts(
                                 client=client,
-                                model_name=selected_model,
+                                model_chain=model_chain,
                                 pdf_bytes=pdf_bytes,
                                 num_pages=num_pages,
+                                status_callback=st.write,
+                            )
+
+                            # Reordena a cadeia priorizando o modelo que acabou de responder sem congestionamento
+                            active_chain = build_model_fallback_chain(
+                                primary_model=model_p1,
+                                discovered_models=st.session_state["discovered_models"],
+                                enable_fallback=auto_fallback_opt,
                             )
 
                             figures_map: Dict[str, Dict[str, Any]] = {}
@@ -1325,30 +1532,54 @@ if st.session_state["analysis_result"] is None:
                                 st.write(f"   Recortando {len(raw_facts['figuras'])} figura(s) original(is) em alta resolução...")
                                 figures_map = crop_figures_from_pdf(pdf_bytes, raw_facts["figuras"])
 
+                            time.sleep(1.5)
                             st.write("3/4 · Redigindo leitura didática completa vinculada às páginas originais...")
-                            draft_note = pass2_generate_didactic_note(
+                            draft_note, model_p2 = pass2_generate_didactic_note(
                                 client=client,
-                                model_name=selected_model,
+                                model_chain=active_chain,
                                 pdf_bytes=pdf_bytes,
                                 raw_facts=raw_facts,
                                 mode=selected_mode,
                                 language=selected_language,
+                                status_callback=st.write,
+                            )
+
+                            active_chain = build_model_fallback_chain(
+                                primary_model=model_p2,
+                                discovered_models=st.session_state["discovered_models"],
+                                enable_fallback=auto_fallback_opt,
                             )
 
                             audit_report = {"correcoes_aplicadas": [], "status": "desativada"}
                             final_note = draft_note
+                            audit_warning = ""
+                            last_model = model_p2
 
                             if run_audit_opt:
+                                time.sleep(1.5)
                                 st.write("4/4 · Executando conferência silenciosa de números, unidades e fidelidade...")
                                 py_alerts = detect_unit_discrepancies(draft_note, raw_facts, pages_text)
-                                final_note, audit_report = pass3_audit_and_fix_note(
-                                    client=client,
-                                    model_name=selected_model,
-                                    pdf_bytes=pdf_bytes,
-                                    raw_facts=raw_facts,
-                                    draft_note=draft_note,
-                                    python_alerts=py_alerts,
-                                )
+                                try:
+                                    final_note, audit_report, model_p3 = pass3_audit_and_fix_note(
+                                        client=client,
+                                        model_chain=active_chain,
+                                        pdf_bytes=pdf_bytes,
+                                        raw_facts=raw_facts,
+                                        draft_note=draft_note,
+                                        python_alerts=py_alerts,
+                                        status_callback=st.write,
+                                    )
+                                    last_model = model_p3
+                                except Exception as audit_exc:
+                                    # Preserva a nota gerada na etapa 3 se apenas a revisão final sofrer 503
+                                    audit_report = {
+                                        "correcoes_aplicadas": py_alerts,
+                                        "status": "parcial_python",
+                                    }
+                                    audit_warning = (
+                                        "A nota foi concluída com os fatos literais extraídos, mas a 3ª revisão "
+                                        f"sofreu instabilidade temporária da API ({audit_exc})."
+                                    )
 
                             st.session_state["analysis_result"] = final_note
                             st.session_state["raw_facts"] = raw_facts
@@ -1359,6 +1590,8 @@ if st.session_state["analysis_result"] is None:
                             st.session_state["pdf_filename"] = uploaded_file.name
                             st.session_state["chat_history"] = []
                             st.session_state["selected_pdf_page"] = 1
+                            st.session_state["last_used_model"] = last_model
+                            st.session_state["audit_warning"] = audit_warning
 
                             status.update(label="Nota pronta!", state="complete", expanded=False)
                             st.rerun()
@@ -1374,10 +1607,13 @@ else:
     raw_facts = st.session_state["raw_facts"] or {}
     base_name = os.path.splitext(st.session_state["pdf_filename"] or "nota_cientifica")[0]
 
-    # Barra superior de ações (Exportação)
+    if st.session_state.get("audit_warning"):
+        st.warning(st.session_state["audit_warning"])
+
     top_col1, top_col2, top_col3 = st.columns([5, 1.8, 1.8])
     with top_col1:
-        st.caption(f"Arquivo analisado: {st.session_state['pdf_filename']}")
+        used_lbl = f" · Modelo usado: `{st.session_state['last_used_model']}`" if st.session_state.get("last_used_model") else ""
+        st.caption(f"Arquivo analisado: {st.session_state['pdf_filename']}{used_lbl}")
     with top_col2:
         docx_bytes = build_word_docx(note, figures_map)
         st.download_button(
@@ -1418,7 +1654,6 @@ else:
             pills_html.append(f'<span class="meta-pill">{len(figures_map)} figura(s) extraída(s)</span>')
         st.markdown(f'<div class="editorial-meta">{"".join(pills_html)}</div>', unsafe_allow_html=True)
 
-        # Em um relance
         glance = note.get("em_um_relance") or {}
         if glance:
             st.markdown(
@@ -1434,7 +1669,6 @@ else:
                 unsafe_allow_html=True,
             )
 
-        # Seções
         displayed_figures = set()
         for sec in note.get("secoes") or []:
             st.markdown('<hr class="divider-editorial">', unsafe_allow_html=True)
@@ -1505,7 +1739,6 @@ else:
                                 unsafe_allow_html=True,
                             )
 
-        # Figuras extras não alocadas em subseções
         leftover_figs = [f for fid, f in figures_map.items() if fid not in displayed_figures]
         if leftover_figs:
             st.markdown('<hr class="divider-editorial">', unsafe_allow_html=True)
@@ -1607,15 +1840,21 @@ else:
                                 "Distinga o que foi demonstrado experimentalmente do que é hipótese dos autores. "
                                 "Use Unicode limpo para fórmulas e unidades, sem código LaTeX bruto."
                             )
-                            resp = client.models.generate_content(
-                                model=selected_model,
-                                contents=[pdf_part, f"Pergunta do leitor: {user_q}"],
-                                config=types.GenerateContentConfig(
-                                    system_instruction=chat_sys,
-                                    temperature=0.15,
-                                ),
+                            chat_chain = build_model_fallback_chain(
+                                primary_model=st.session_state.get("last_used_model") or selected_model,
+                                discovered_models=st.session_state["discovered_models"],
+                                enable_fallback=auto_fallback_opt,
                             )
-                            answer = resp.text or "Não foi possível gerar resposta."
+                            answer, chat_model = call_gemini_resilient(
+                                client=client,
+                                model_chain=chat_chain,
+                                contents=[pdf_part, f"Pergunta do leitor: {user_q}"],
+                                system_instruction=chat_sys,
+                                temperature=0.15,
+                                expect_json=False,
+                                max_retries_per_model=3,
+                            )
+                            answer = str(answer or "Não foi possível gerar resposta.")
                             st.markdown(answer)
                             st.session_state["chat_history"].append({"role": "assistant", "content": answer})
                         except Exception as exc:
