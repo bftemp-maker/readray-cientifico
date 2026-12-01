@@ -1243,7 +1243,7 @@ with st.sidebar:
 
     selected_model = st.selectbox(
         "Modelo Gemini",
-        ["gemini-2.5-flash", "gemini-2.5-pro"],
+        ["gemini-3.8-flash", "gemini-2.5-pro"],
         index=0,
         help="Flash é rápido e econômico; Pro oferece profundidade máxima em artigos muito densos.",
     )
